@@ -60,20 +60,32 @@ jobs:
           files: releases/*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.MY_GIT_TOKEN }}
-      - name: Delete old releases
+      - name: Clean up expired daily releases
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.MY_GIT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          DELETE_EXPIRED_RELEASES: ${{ vars.PIXIV_RELEASE_RETENTION_DELETE }}
         run: |
-          # 获取 7 天前的时间戳
-          cutoff=$(date -d '7 days ago' +%s)
+          cutoff=$(date -u -d "7 days ago" +%s)
+          inventory=$(mktemp -d)
+          trap 'rm -rf "$inventory"' EXIT
 
-          # 列出所有 release，逐条处理
-          gh release list --limit 100 --json tagName,publishedAt --jq '.[] | "\(.tagName) \(.publishedAt)"' | while read -r tag date; do
-            # 把发布日期转成时间戳
-            release_time=$(date -d "$date" +%s 2>/dev/null || echo 0)
+          # Finish listing and filtering every page before touching any release.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$inventory/pages.json"
+          jq -r --argjson cutoff "$cutoff" '
+            .[]
+            | select(.draft == false and .published_at != null)
+            | select(.tag_name | test("^daily-[0-9]+$"))
+            | select((.published_at | fromdateiso8601) < $cutoff)
+            | [.tag_name, .published_at] | @tsv
+          ' "$inventory/pages.json" > "$inventory/expired.tsv"
 
-            if [ "$release_time" -lt "$cutoff" ] && [ "$release_time" -ne 0 ]; then
-              echo "Deleting release: $tag (published: $date)"
-              gh release delete "$tag" --yes --cleanup-tag
+          echo "Expired daily releases: $(wc -l < "$inventory/expired.tsv")"
+          while IFS=$'\t' read -r tag published; do
+            if [[ "$DELETE_EXPIRED_RELEASES" == "true" ]]; then
+              echo "Deleting release and tag: $tag (published: $published)"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            else
+              echo "Preview only: $tag (published: $published)"
             fi
-          done
+          done < "$inventory/expired.tsv"
